@@ -5,7 +5,7 @@ to **blackbody radiation**. A 3D hard-sphere gas thermalises to the Maxwell–Bo
 distribution purely through elastic collisions; every collision can emit a photon, and
 the tally of emitted photons builds a thermal spectrum in real time.
 
-**▶ Live demo:** _<add your GitHub Pages URL here>_
+**▶ Live demo:** https://mbailes.github.io/thermal-gas-blackbody/
 
 No build step, no dependencies to install — it's a single `index.html`
 (Three.js is loaded from a CDN). Just open it.
