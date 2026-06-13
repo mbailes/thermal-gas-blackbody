@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thermal Gas → Blackbody Radiation</title>
+<style>
+  :root { --bg:#0b0d17; --panel:#141826; --ink:#e8eaf0; --mut:#9aa6c0; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--ink);
+              font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif; }
+  #app { display:grid; grid-template-columns: 200px 1fr 360px; grid-template-rows:1fr;
+         height:100vh; gap:8px; padding:8px; }
+  h1 { font-size:15px; font-weight:600; margin:0 0 8px; letter-spacing:.3px; }
+  .sub { color:var(--mut); font-size:11px; line-height:1.4; margin-bottom:12px; }
+  #controls { background:var(--panel); border-radius:12px; padding:14px; overflow:auto; }
+  .grp { margin-bottom:16px; }
+  .grp label.h { display:block; font-size:11px; text-transform:uppercase;
+                 letter-spacing:.6px; color:var(--mut); margin-bottom:6px; }
+  select, button { width:100%; padding:8px; border-radius:8px; border:1px solid #2c3550;
+                   background:#0e1322; color:var(--ink); font-size:13px; font-family:inherit; }
+  button { cursor:pointer; } button:hover { background:#1a2138; }
+  .row { display:flex; align-items:center; gap:8px; margin:6px 0; font-size:13px; }
+  .row input { accent-color:#5b8def; }
+  .seg { display:flex; gap:6px; }
+  .seg button { flex:1; }
+  .seg button.on { background:#2a63c8; border-color:#3a7; }
+  #viewwrap { position:relative; background:#070912; border-radius:12px; overflow:hidden; }
+  #view { width:100%; height:100%; display:block; }
+  #hud { position:absolute; top:10px; left:12px; font-size:12px; color:#cdd;
+         background:rgba(0,0,0,.45); padding:6px 9px; border-radius:7px; line-height:1.5; }
+  #hint { position:absolute; bottom:8px; right:12px; font-size:11px; color:#778; }
+  #charts { display:flex; flex-direction:column; gap:8px; }
+  .card { background:var(--panel); border-radius:12px; padding:10px 12px; flex:1;
+          display:flex; flex-direction:column; }
+  .card h2 { font-size:12px; font-weight:600; margin:0 0 2px; }
+  .card .cap { font-size:10px; color:var(--mut); margin:0 0 6px; }
+  canvas.chart { width:100%; flex:1; min-height:120px; }
+  a { color:#7fa6ff; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="controls">
+    <h1>Thermal gas → light</h1>
+    <div class="sub">A hard-sphere gas thermalises to Maxwell–Boltzmann. Every
+      collision can emit a photon; the tally builds a thermal spectrum.</div>
+
+    <div class="grp">
+      <label class="h" for="tracked">Tracked particles</label>
+      <select id="tracked">
+        <option value="0">0</option>
+        <option value="1" selected>1</option>
+        <option value="3">3</option>
+        <option value="10">10</option>
+        <option value="30">30</option>
+        <option value="100">100</option>
+      </select>
+    </div>
+
+    <div class="grp">
+      <label class="h">Emission model</label>
+      <div class="seg" id="modeSeg">
+        <button data-mode="wien" class="on">Wien</button>
+        <button data-mode="planck">Planck</button>
+      </div>
+      <div class="sub" id="modeDesc" style="margin-top:6px;">Spontaneous emission
+        only → ν²e<sup>−hν/kT</sup>.</div>
+    </div>
+
+    <div class="grp">
+      <label class="h">Show</label>
+      <div class="row"><input type="checkbox" id="showParticles" checked><label for="showParticles">particles</label></div>
+      <div class="row"><input type="checkbox" id="showTraj" checked><label for="showTraj">trajectories</label></div>
+      <div class="row"><input type="checkbox" id="showPhotons" checked><label for="showPhotons">photons</label></div>
+    </div>
+
+    <div class="grp">
+      <button id="reset">Reset</button>
+    </div>
+    <div class="sub">Drag the box to rotate · scroll to zoom.</div>
+  </div>
+
+  <div id="viewwrap">
+    <canvas id="view"></canvas>
+    <div id="hud"></div>
+    <div id="hint">drag to rotate · scroll to zoom</div>
+  </div>
+
+  <div id="charts">
+    <div class="card">
+      <h2>Gas speed |v|</h2>
+      <div class="cap">thermalises to the 3D Maxwell–Boltzmann curve (green)</div>
+      <canvas id="speedChart" class="chart"></canvas>
+    </div>
+    <div class="card">
+      <h2 id="specTitle">Emitted-photon spectrum — Wien</h2>
+      <div class="cap">bars = emitted photons · black = Wien · red = Planck</div>
+      <canvas id="specChart" class="chart"></canvas>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------------- parameters ----------------
+const N = 1200, L = 12, RAD = 0.5, V0 = Math.sqrt(3), KT = 1.0;
+const DT = 0.02, SUBSTEPS = 2;
+const HV_MAX = 6, NBINS = 45, BASE = 1.0;
+const C_LIGHT = 11, PH_MAX = 700, PH_LIFE = 90, TRAIL_LEN = 200;
+
+// ---------------- state ----------------
+let pos = new Float32Array(N*3), vel = new Float32Array(N*3);
+let planckMode = false;
+let spec = new Float64Array(NBINS);
+let trackedIdx = [];
+let trails = [];          // array of {idx, buf:Float32Array, len, head, line}
+// photons
+let ph = { pos: [], vel: [], E: [], age: [] };
+
+function rand(){ return Math.random(); }
+function randn(){ // Box-Muller
+  let u=0,v=0; while(!u) u=Math.random(); while(!v) v=Math.random();
+  return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);
+}
+
+function initState(){
+  for(let i=0;i<N;i++){
+    pos[3*i]   = RAD + rand()*(L-2*RAD);
+    pos[3*i+1] = RAD + rand()*(L-2*RAD);
+    pos[3*i+2] = RAD + rand()*(L-2*RAD);
+    let dx=randn(), dy=randn(), dz=randn();
+    const n=Math.hypot(dx,dy,dz)||1; dx/=n; dy/=n; dz/=n;
+    vel[3*i]=V0*dx; vel[3*i+1]=V0*dy; vel[3*i+2]=V0*dz;
+  }
+  spec.fill(0);
+  ph = { pos: [], vel: [], E: [], age: [] };
+}
+
+// ---------------- emission ----------------
+function emit(Eavail, lx, ly, lz){
+  let nu = rand()*HV_MAX;
+  let pacc = BASE*(nu/HV_MAX)*(nu/HV_MAX);          // mode density ~ nu^2  (Wien)
+  if(planckMode) pacc /= (1 - Math.exp(-nu/KT));    // x (1+n): stimulated emission -> Planck
+  if(rand() < pacc && nu <= Eavail){
+    let b = Math.min(NBINS-1, Math.floor(nu/HV_MAX*NBINS));
+    spec[b] += 1;
+    if(ph.E.length < PH_MAX){
+      let dx=randn(),dy=randn(),dz=randn(); const n=Math.hypot(dx,dy,dz)||1;
+      ph.pos.push(lx,ly,lz);
+      ph.vel.push(C_LIGHT*dx/n, C_LIGHT*dy/n, C_LIGHT*dz/n);
+      ph.E.push(nu); ph.age.push(0);
+    }
+  }
+}
+
+// ---------------- collisions (uniform grid) ----------------
+const cell = 2*RAD, nc = Math.ceil(L/cell)+1;
+const grid = new Array(nc*nc*nc);
+const used = new Uint8Array(N);
+function cidx(cx,cy,cz){ return (cx*nc+cy)*nc+cz; }
+
+function collide(){
+  for(let c=0;c<grid.length;c++) grid[c] = null;
+  for(let i=0;i<N;i++){
+    let cx=Math.min(nc-1,Math.max(0,(pos[3*i]/cell)|0));
+    let cy=Math.min(nc-1,Math.max(0,(pos[3*i+1]/cell)|0));
+    let cz=Math.min(nc-1,Math.max(0,(pos[3*i+2]/cell)|0));
+    const c=cidx(cx,cy,cz); (grid[c] || (grid[c]=[])).push(i);
+  }
+  used.fill(0);
+  const d2 = (2*RAD)*(2*RAD);
+  for(let i=0;i<N;i++){
+    if(used[i]) continue;
+    let cx=Math.min(nc-1,Math.max(0,(pos[3*i]/cell)|0));
+    let cy=Math.min(nc-1,Math.max(0,(pos[3*i+1]/cell)|0));
+    let cz=Math.min(nc-1,Math.max(0,(pos[3*i+2]/cell)|0));
+    for(let ax=-1;ax<=1 && !used[i];ax++)
+    for(let ay=-1;ay<=1 && !used[i];ay++)
+    for(let az=-1;az<=1 && !used[i];az++){
+      const gx=cx+ax,gy=cy+ay,gz=cz+az;
+      if(gx<0||gy<0||gz<0||gx>=nc||gy>=nc||gz>=nc) continue;
+      const lst=grid[cidx(gx,gy,gz)]; if(!lst) continue;
+      for(let k=0;k<lst.length;k++){
+        const j=lst[k]; if(j<=i||used[j]) continue;
+        let rx=pos[3*i]-pos[3*j], ry=pos[3*i+1]-pos[3*j+1], rz=pos[3*i+2]-pos[3*j+2];
+        const r2=rx*rx+ry*ry+rz*rz;
+        if(r2>d2 || r2<1e-9) continue;
+        const r=Math.sqrt(r2); rx/=r; ry/=r; rz/=r;
+        let dvx=vel[3*i]-vel[3*j], dvy=vel[3*i+1]-vel[3*j+1], dvz=vel[3*i+2]-vel[3*j+2];
+        const vn=dvx*rx+dvy*ry+dvz*rz;
+        if(vn>=0) continue;                 // only approaching
+        // equal-mass elastic: swap normal components (disjoint -> energy conserving)
+        vel[3*i]-=vn*rx; vel[3*i+1]-=vn*ry; vel[3*i+2]-=vn*rz;
+        vel[3*j]+=vn*rx; vel[3*j+1]+=vn*ry; vel[3*j+2]+=vn*rz;
+        used[i]=used[j]=1;
+        const mu=0.5, Eav=0.5*mu*vn*vn;
+        emit(Eav, (pos[3*i]+pos[3*j])/2, (pos[3*i+1]+pos[3*j+1])/2, (pos[3*i+2]+pos[3*j+2])/2);
+        break;
+      }
+    }
+  }
+}
+
+function step(){
+  for(let i=0;i<3*N;i++) pos[i]+=vel[i]*DT;
+  collide();
+  // walls
+  for(let i=0;i<N;i++){
+    for(let d=0;d<3;d++){
+      const p=pos[3*i+d];
+      if(p<RAD){ const E=0.5*vel[3*i+d]*vel[3*i+d];
+        emit(E, pos[3*i],pos[3*i+1],pos[3*i+2]); pos[3*i+d]=2*RAD-p; vel[3*i+d]*=-1; }
+      else if(p>L-RAD){ const E=0.5*vel[3*i+d]*vel[3*i+d];
+        emit(E, pos[3*i],pos[3*i+1],pos[3*i+2]); pos[3*i+d]=2*(L-RAD)-p; vel[3*i+d]*=-1; }
+    }
+  }
+  // advance photons, prune
+  const np_={pos:[],vel:[],E:[],age:[]};
+  for(let k=0;k<ph.E.length;k++){
+    let x=ph.pos[3*k]+ph.vel[3*k]*DT, y=ph.pos[3*k+1]+ph.vel[3*k+1]*DT, z=ph.pos[3*k+2]+ph.vel[3*k+2]*DT;
+    const age=ph.age[k]+1;
+    if(age<PH_LIFE && x>-1&&x<L+1&&y>-1&&y<L+1&&z>-1&&z<L+1){
+      np_.pos.push(x,y,z); np_.vel.push(ph.vel[3*k],ph.vel[3*k+1],ph.vel[3*k+2]);
+      np_.E.push(ph.E[k]); np_.age.push(age);
+    }
+  }
+  ph=np_;
+  // record trails
+  for(const tr of trails){
+    const i=tr.idx;
+    tr.buf[3*tr.head]=pos[3*i]; tr.buf[3*tr.head+1]=pos[3*i+1]; tr.buf[3*tr.head+2]=pos[3*i+2];
+    tr.head=(tr.head+1)%TRAIL_LEN; if(tr.len<TRAIL_LEN) tr.len++;
+  }
+}
+
+// ---------------- three.js scene ----------------
+const canvas=document.getElementById('view');
+const renderer=new THREE.WebGLRenderer({canvas, antialias:true});
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x070912);
+const camera=new THREE.PerspectiveCamera(45,1,0.1,500);
+camera.position.set(L*1.6, L*1.1, L*1.9);
+const controls=new OrbitControls(camera, canvas);
+controls.target.set(L/2,L/2,L/2); controls.update();
+
+// cube wireframe
+const cubeGeo=new THREE.BoxGeometry(L,L,L);
+const edges=new THREE.LineSegments(new THREE.EdgesGeometry(cubeGeo),
+            new THREE.LineBasicMaterial({color:0x445, transparent:true, opacity:0.6}));
+edges.position.set(L/2,L/2,L/2); scene.add(edges);
+
+// particles
+const pGeo=new THREE.BufferGeometry();
+pGeo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+const particles=new THREE.Points(pGeo, new THREE.PointsMaterial(
+  {color:0x9aa3b8, size:0.28, sizeAttenuation:true}));
+scene.add(particles);
+
+// photons (vertex colours by frequency)
+let phPosAttr=new THREE.BufferAttribute(new Float32Array(PH_MAX*3),3);
+let phColAttr=new THREE.BufferAttribute(new Float32Array(PH_MAX*3),3);
+const phGeo=new THREE.BufferGeometry();
+phGeo.setAttribute('position', phPosAttr); phGeo.setAttribute('color', phColAttr);
+const photons=new THREE.Points(phGeo, new THREE.PointsMaterial(
+  {size:0.5, sizeAttenuation:true, vertexColors:true}));
+scene.add(photons);
+
+function hsl2rgb(h,s,l){
+  const a=s*Math.min(l,1-l);
+  const f=n=>{const k=(n+h*12)%12; return l-a*Math.max(-1,Math.min(k-3,9-k,1));};
+  return [f(0),f(8),f(4)];
+}
+
+const trailColors=[0x00e5ff,0xff5bb0,0xffd23b,0x7bd58a,0xb07bff,0xff8c42];
+function setTracked(k){
+  for(const tr of trails) scene.remove(tr.line);
+  trails=[];
+  const chosen=new Set();
+  while(chosen.size<Math.min(k,N)) chosen.add((rand()*N)|0);
+  let ci=0;
+  for(const i of chosen){
+    const buf=new Float32Array(TRAIL_LEN*3);
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(buf,3));
+    const col=trailColors[ci%trailColors.length]; ci++;
+    const line=new THREE.Line(g, new THREE.LineBasicMaterial({color:col}));
+    line.visible=document.getElementById('showTraj').checked;
+    scene.add(line);
+    trails.push({idx:i, buf, len:0, head:0, line, geo:g});
+  }
+}
+
+function updateTrailGeometry(){
+  for(const tr of trails){
+    // build ordered positions from ring buffer
+    const arr=tr.geo.attributes.position.array;
+    let w=0;
+    for(let s=0;s<tr.len;s++){
+      const idx=(tr.head - tr.len + s + TRAIL_LEN)%TRAIL_LEN;
+      arr[3*w]=tr.buf[3*idx]; arr[3*w+1]=tr.buf[3*idx+1]; arr[3*w+2]=tr.buf[3*idx+2]; w++;
+    }
+    tr.geo.setDrawRange(0, tr.len);
+    tr.geo.attributes.position.needsUpdate=true;
+  }
+}
+
+// ---------------- charts ----------------
+function setupChart(id){
+  const c=document.getElementById(id); const ctx=c.getContext('2d');
+  function fit(){ const r=c.getBoundingClientRect(); const dpr=devicePixelRatio||1;
+    c.width=r.width*dpr; c.height=r.height*dpr; ctx.setTransform(dpr,0,0,dpr,0,0);
+    c._w=r.width; c._h=r.height; }
+  return {c,ctx,fit};
+}
+const speedCh=setupChart('speedChart'), specCh=setupChart('specChart');
+
+function axisBox(ch){ const {ctx}=ch,w=ch.c._w,h=ch.c._h,m={l:34,r:8,t:8,b:20};
+  ctx.clearRect(0,0,w,h); ctx.strokeStyle='#33405e';
+  ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(m.l,m.t); ctx.lineTo(m.l,h-m.b);
+  ctx.lineTo(w-m.r,h-m.b); ctx.stroke(); return {w,h,m}; }
+
+function drawSpeed(){
+  const ch=speedCh, {w,h,m}=axisBox(ch), ctx=ch.ctx;
+  const xmax=6, ymax=0.75, NB=40;
+  const bins=new Float64Array(NB);
+  for(let i=0;i<N;i++){ const s=Math.hypot(vel[3*i],vel[3*i+1],vel[3*i+2]);
+    let b=Math.floor(s/xmax*NB); if(b>=0&&b<NB) bins[b]++; }
+  const bw=(w-m.l-m.r)/NB;
+  ctx.fillStyle='#7f8aa3';
+  for(let b=0;b<NB;b++){ const dens=bins[b]/N/(xmax/NB);
+    const bh=(dens/ymax)*(h-m.t-m.b);
+    ctx.fillRect(m.l+b*bw, h-m.b-bh, bw*0.9, bh); }
+  // MB curve
+  ctx.strokeStyle='#43d17a'; ctx.lineWidth=2; ctx.beginPath();
+  for(let p=0;p<=120;p++){ const s=p/120*xmax;
+    const f=Math.sqrt(2/Math.PI)*s*s/Math.pow(KT,1.5)*Math.exp(-s*s/(2*KT));
+    const X=m.l+(s/xmax)*(w-m.l-m.r), Y=h-m.b-(f/ymax)*(h-m.t-m.b);
+    p?ctx.lineTo(X,Y):ctx.moveTo(X,Y); } ctx.stroke();
+}
+
+function normCurve(fn){ const g=[],dg=HV_MAX/200; let sum=0;
+  for(let i=0;i<=200;i++){ const x=Math.max(1e-3,i*dg); const y=fn(x); g.push([x,y]); sum+=y*dg; }
+  return {g, sum};
+}
+function drawSpec(){
+  const ch=specCh, {w,h,m}=axisBox(ch), ctx=ch.ctx;
+  let tot=0; for(let b=0;b<NBINS;b++) tot+=spec[b];
+  if(tot<30){ ctx.fillStyle='#667'; ctx.font='12px sans-serif';
+    ctx.fillText('collecting photons…', m.l+20, h/2); return; }
+  const wien=normCurve(x=>x*x*Math.exp(-x/KT));
+  const planck=normCurve(x=>x*x/(Math.exp(x/KT)-1));
+  // data density
+  const dens=new Float64Array(NBINS); let dmax=0;
+  const bw=HV_MAX/NBINS;
+  for(let b=0;b<NBINS;b++){ dens[b]=spec[b]/tot/bw; dmax=Math.max(dmax,dens[b]); }
+  let cmax=0; for(const [,y] of wien.g) cmax=Math.max(cmax,y/wien.sum);
+  for(const [,y] of planck.g) cmax=Math.max(cmax,y/planck.sum);
+  const ymax=Math.max(dmax,cmax)*1.15;
+  const bwPix=(w-m.l-m.r)/NBINS;
+  for(let b=0;b<NBINS;b++){ const nu=(b+0.5)*bw;
+    const col=hsl2rgb(Math.min(1,nu/HV_MAX)*0.78,0.95,0.55);
+    ctx.fillStyle=`rgb(${col[0]*255|0},${col[1]*255|0},${col[2]*255|0})`;
+    const bh=(dens[b]/ymax)*(h-m.t-m.b);
+    ctx.fillRect(m.l+b*bwPix, h-m.b-bh, bwPix*0.92, bh); }
+  function plot(curve,color,lw,alpha){ ctx.strokeStyle=color; ctx.globalAlpha=alpha;
+    ctx.lineWidth=lw; ctx.beginPath();
+    curve.g.forEach(([x,y],i)=>{ const Y=y/curve.sum;
+      const X=m.l+(x/HV_MAX)*(w-m.l-m.r), YY=h-m.b-(Y/ymax)*(h-m.t-m.b);
+      i?ctx.lineTo(X,YY):ctx.moveTo(X,YY); }); ctx.stroke(); ctx.globalAlpha=1; }
+  plot(wien,'#000000', planckMode?1.2:2.8, planckMode?0.5:1);
+  plot(planck,'#ff3b3b', planckMode?2.8:1.2, planckMode?1:0.6);
+}
+
+// ---------------- main loop ----------------
+function resize(){ const r=document.getElementById('viewwrap').getBoundingClientRect();
+  renderer.setPixelRatio(devicePixelRatio||1); renderer.setSize(r.width,r.height,false);
+  camera.aspect=r.width/r.height; camera.updateProjectionMatrix();
+  speedCh.fit(); specCh.fit(); }
+window.addEventListener('resize', resize);
+
+let liveCount=0;
+function animate(){
+  requestAnimationFrame(animate);
+  for(let s=0;s<SUBSTEPS;s++) step();
+  liveCount=ph.E.length;
+  particles.geometry.attributes.position.needsUpdate=true;
+  // photons
+  const pa=phPosAttr.array, ca=phColAttr.array, c3=[0,0,0];
+  const npho=Math.min(PH_MAX, ph.E.length);
+  for(let k=0;k<npho;k++){ pa[3*k]=ph.pos[3*k]; pa[3*k+1]=ph.pos[3*k+1]; pa[3*k+2]=ph.pos[3*k+2];
+    const col=hsl2rgb(Math.min(1,ph.E[k]/HV_MAX)*0.78,0.95,0.6);
+    ca[3*k]=col[0]; ca[3*k+1]=col[1]; ca[3*k+2]=col[2]; }
+  phGeo.setDrawRange(0, npho);
+  phPosAttr.needsUpdate=true; phColAttr.needsUpdate=true;
+  photons.visible=document.getElementById('showPhotons').checked;
+  updateTrailGeometry();
+  renderer.render(scene,camera);
+  drawSpeed(); drawSpec();
+  const rms=(()=>{let s=0;for(let i=0;i<N;i++)s+=vel[3*i]**2+vel[3*i+1]**2+vel[3*i+2]**2;return Math.sqrt(s/N);})();
+  document.getElementById('hud').innerHTML=
+    `particles: ${N}<br>rms speed: ${rms.toFixed(2)} (eq ${(Math.sqrt(3*KT)).toFixed(2)})<br>photons live: ${liveCount}`;
+}
+
+// ---------------- UI ----------------
+document.getElementById('tracked').addEventListener('change', e=> setTracked(+e.target.value));
+document.getElementById('showParticles').addEventListener('change', e=> particles.visible=e.target.checked);
+document.getElementById('showTraj').addEventListener('change', e=>{ for(const tr of trails) tr.line.visible=e.target.checked; });
+document.getElementById('reset').addEventListener('click', ()=>{ initState(); setTracked(+document.getElementById('tracked').value); });
+document.querySelectorAll('#modeSeg button').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    document.querySelectorAll('#modeSeg button').forEach(b=>b.classList.remove('on'));
+    btn.classList.add('on');
+    planckMode = btn.dataset.mode==='planck';
+    spec.fill(0);
+    document.getElementById('specTitle').textContent='Emitted-photon spectrum — '+(planckMode?'Planck':'Wien');
+    document.getElementById('modeDesc').innerHTML = planckMode
+      ? 'With stimulated emission ×(1+n) → ν²/(e<sup>hν/kT</sup>−1) = Planck.'
+      : 'Spontaneous emission only → ν²e<sup>−hν/kT</sup>.';
+  });
+});
+
+initState();
+resize();
+setTracked(1);
+animate();
+</script>
+</body>
+</html>
