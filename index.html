@@ -50,10 +50,10 @@
       <label class="h" for="tracked">Tracked particles</label>
       <select id="tracked">
         <option value="0">0</option>
-        <option value="1" selected>1</option>
+        <option value="1">1</option>
         <option value="3">3</option>
         <option value="10">10</option>
-        <option value="30">30</option>
+        <option value="30" selected>30</option>
         <option value="100">100</option>
       </select>
     </div>
@@ -76,6 +76,21 @@
     </div>
 
     <div class="grp">
+      <label class="h">Display</label>
+      <button id="autospin">Auto-spin</button>
+    </div>
+
+    <div class="grp">
+      <button id="diffusion">Diffusion ▸ track 30 nearest centre</button>
+    </div>
+
+    <div class="grp">
+      <label class="h" for="speed">Speed — <span id="speedVal">0.35×</span></label>
+      <input type="range" id="speed" min="0.05" max="1.5" step="0.05" value="0.35" style="width:100%; accent-color:#5b8def;">
+    </div>
+
+    <div class="grp seg">
+      <button id="pause">Pause</button>
       <button id="reset">Reset</button>
     </div>
     <div class="sub">Drag the box to rotate · scroll to zoom.</div>
@@ -95,8 +110,13 @@
     </div>
     <div class="card">
       <h2 id="specTitle">Emitted-photon spectrum — Wien</h2>
-      <div class="cap">bars = emitted photons · black = Wien · red = Planck</div>
+      <div class="cap">bars = emitted photons · white = Wien · red = Planck</div>
       <canvas id="specChart" class="chart"></canvas>
+    </div>
+    <div class="card">
+      <h2>Diffusion — how far the central 30 have spread</h2>
+      <div class="cap">blue = median |Δr| · orange dashed = ∝√t (random-walk law)</div>
+      <canvas id="diffChart" class="chart"></canvas>
     </div>
   </div>
 </div>
@@ -113,13 +133,16 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 // ---------------- parameters ----------------
 const N = 1200, L = 12, RAD = 0.5, V0 = Math.sqrt(3), KT = 1.0;
-const DT = 0.02, SUBSTEPS = 2;
-const HV_MAX = 6, NBINS = 45, BASE = 1.0;
-const C_LIGHT = 11, PH_MAX = 700, PH_LIFE = 90, TRAIL_LEN = 200;
+const DT = 0.02;
+const HV_MAX = 12, NBINS = 90, BASE = 4.0;
+const C_LIGHT = 6, PH_MAX = 700, PH_LIFE = 120, TRAIL_LEN = 1980;
 
 // ---------------- state ----------------
 let pos = new Float32Array(N*3), vel = new Float32Array(N*3);
 let planckMode = false;
+let dt = DT, speed = 0.35, paused = false;
+let simTime = 0;                 // accumulated simulation time
+let diffusion = false, diffData = [], diffT0 = 0, diffOrigins = [];  // diffusion measurement
 let spec = new Float64Array(NBINS);
 let trackedIdx = [];
 let trails = [];          // array of {idx, buf:Float32Array, len, head, line}
@@ -211,7 +234,7 @@ function collide(){
 }
 
 function step(){
-  for(let i=0;i<3*N;i++) pos[i]+=vel[i]*DT;
+  for(let i=0;i<3*N;i++) pos[i]+=vel[i]*dt;
   collide();
   // walls
   for(let i=0;i<N;i++){
@@ -226,7 +249,7 @@ function step(){
   // advance photons, prune
   const np_={pos:[],vel:[],E:[],age:[]};
   for(let k=0;k<ph.E.length;k++){
-    let x=ph.pos[3*k]+ph.vel[3*k]*DT, y=ph.pos[3*k+1]+ph.vel[3*k+1]*DT, z=ph.pos[3*k+2]+ph.vel[3*k+2]*DT;
+    let x=ph.pos[3*k]+ph.vel[3*k]*dt, y=ph.pos[3*k+1]+ph.vel[3*k+1]*dt, z=ph.pos[3*k+2]+ph.vel[3*k+2]*dt;
     const age=ph.age[k]+1;
     if(age<PH_LIFE && x>-1&&x<L+1&&y>-1&&y<L+1&&z>-1&&z<L+1){
       np_.pos.push(x,y,z); np_.vel.push(ph.vel[3*k],ph.vel[3*k+1],ph.vel[3*k+2]);
@@ -240,6 +263,16 @@ function step(){
     tr.buf[3*tr.head]=pos[3*i]; tr.buf[3*tr.head+1]=pos[3*i+1]; tr.buf[3*tr.head+2]=pos[3*i+2];
     tr.head=(tr.head+1)%TRAIL_LEN; if(tr.len<TRAIL_LEN) tr.len++;
   }
+  simTime += dt;
+}
+
+function medianDisplacement(){
+  // median over the tracked set of |r(t) - r0|, the displacement since release
+  const ds=trails.map((tr,j)=>{ const i=tr.idx, o=diffOrigins[j]||[0,0,0];
+    return Math.hypot(pos[3*i]-o[0], pos[3*i+1]-o[1], pos[3*i+2]-o[2]); }).sort((a,b)=>a-b);
+  if(!ds.length) return 0;
+  const h=ds.length>>1;
+  return ds.length%2 ? ds[h] : 0.5*(ds[h-1]+ds[h]);
 }
 
 // ---------------- three.js scene ----------------
@@ -280,18 +313,21 @@ function hsl2rgb(h,s,l){
 }
 
 const trailColors=[0x00e5ff,0xff5bb0,0xffd23b,0x7bd58a,0xb07bff,0xff8c42];
-function setTracked(k){
+function setTracked(k, explicitIdx){
   for(const tr of trails) scene.remove(tr.line);
   trails=[];
-  const chosen=new Set();
-  while(chosen.size<Math.min(k,N)) chosen.add((rand()*N)|0);
+  let chosen;
+  if(explicitIdx){ chosen = explicitIdx.slice(0, k); }
+  else { const s=new Set(); while(s.size<Math.min(k,N)) s.add((rand()*N)|0); chosen=[...s]; }
   let ci=0;
   for(const i of chosen){
-    const buf=new Float32Array(TRAIL_LEN*3);
+    const buf=new Float32Array(TRAIL_LEN*3);   // ring buffer of raw samples
+    const gbuf=new Float32Array(TRAIL_LEN*3);  // ordered draw buffer (separate!)
     const g=new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(buf,3));
+    g.setAttribute('position', new THREE.BufferAttribute(gbuf,3));
     const col=trailColors[ci%trailColors.length]; ci++;
     const line=new THREE.Line(g, new THREE.LineBasicMaterial({color:col}));
+    line.frustumCulled=false;
     line.visible=document.getElementById('showTraj').checked;
     scene.add(line);
     trails.push({idx:i, buf, len:0, head:0, line, geo:g});
@@ -320,15 +356,16 @@ function setupChart(id){
     c._w=r.width; c._h=r.height; }
   return {c,ctx,fit};
 }
-const speedCh=setupChart('speedChart'), specCh=setupChart('specChart');
+const speedCh=setupChart('speedChart'), specCh=setupChart('specChart'), diffCh=setupChart('diffChart');
 
-function axisBox(ch){ const {ctx}=ch,w=ch.c._w,h=ch.c._h,m={l:34,r:8,t:8,b:20};
-  ctx.clearRect(0,0,w,h); ctx.strokeStyle='#33405e';
-  ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(m.l,m.t); ctx.lineTo(m.l,h-m.b);
-  ctx.lineTo(w-m.r,h-m.b); ctx.stroke(); return {w,h,m}; }
+function axis(ctx,w,h,m){ ctx.strokeStyle='#33405e'; ctx.lineWidth=1; ctx.beginPath();
+  ctx.moveTo(m.l,m.t); ctx.lineTo(m.l,h-m.b); ctx.lineTo(w-m.r,h-m.b); ctx.stroke(); }
+function panelLabel(ctx,m,label){ if(!label) return; ctx.fillStyle='#9aa6c0';
+  ctx.font='10px sans-serif'; ctx.fillText(label, m.l+4, m.t+9); }
 
-function drawSpeed(){
-  const ch=speedCh, {w,h,m}=axisBox(ch), ctx=ch.ctx;
+function drawSpeedAt(ctx,x0,y0,w,h,label){
+  ctx.save(); ctx.translate(x0,y0);
+  const m={l:34,r:8,t:8,b:20}; axis(ctx,w,h,m);
   const xmax=6, ymax=0.75, NB=40;
   const bins=new Float64Array(NB);
   for(let i=0;i<N;i++){ const s=Math.hypot(vel[3*i],vel[3*i+1],vel[3*i+2]);
@@ -336,30 +373,28 @@ function drawSpeed(){
   const bw=(w-m.l-m.r)/NB;
   ctx.fillStyle='#7f8aa3';
   for(let b=0;b<NB;b++){ const dens=bins[b]/N/(xmax/NB);
-    const bh=(dens/ymax)*(h-m.t-m.b);
-    ctx.fillRect(m.l+b*bw, h-m.b-bh, bw*0.9, bh); }
-  // MB curve
+    const bh=(dens/ymax)*(h-m.t-m.b); ctx.fillRect(m.l+b*bw, h-m.b-bh, bw*0.9, bh); }
   ctx.strokeStyle='#43d17a'; ctx.lineWidth=2; ctx.beginPath();
   for(let p=0;p<=120;p++){ const s=p/120*xmax;
     const f=Math.sqrt(2/Math.PI)*s*s/Math.pow(KT,1.5)*Math.exp(-s*s/(2*KT));
     const X=m.l+(s/xmax)*(w-m.l-m.r), Y=h-m.b-(f/ymax)*(h-m.t-m.b);
     p?ctx.lineTo(X,Y):ctx.moveTo(X,Y); } ctx.stroke();
+  panelLabel(ctx,m,label); ctx.restore();
 }
 
 function normCurve(fn){ const g=[],dg=HV_MAX/200; let sum=0;
   for(let i=0;i<=200;i++){ const x=Math.max(1e-3,i*dg); const y=fn(x); g.push([x,y]); sum+=y*dg; }
   return {g, sum};
 }
-function drawSpec(){
-  const ch=specCh, {w,h,m}=axisBox(ch), ctx=ch.ctx;
+function drawSpecAt(ctx,x0,y0,w,h,label){
+  ctx.save(); ctx.translate(x0,y0);
+  const m={l:34,r:8,t:8,b:20}; axis(ctx,w,h,m);
   let tot=0; for(let b=0;b<NBINS;b++) tot+=spec[b];
   if(tot<30){ ctx.fillStyle='#667'; ctx.font='12px sans-serif';
-    ctx.fillText('collecting photons…', m.l+20, h/2); return; }
+    ctx.fillText('collecting photons…', m.l+20, h/2); panelLabel(ctx,m,label); ctx.restore(); return; }
   const wien=normCurve(x=>x*x*Math.exp(-x/KT));
   const planck=normCurve(x=>x*x/(Math.exp(x/KT)-1));
-  // data density
-  const dens=new Float64Array(NBINS); let dmax=0;
-  const bw=HV_MAX/NBINS;
+  const dens=new Float64Array(NBINS); let dmax=0; const bw=HV_MAX/NBINS;
   for(let b=0;b<NBINS;b++){ dens[b]=spec[b]/tot/bw; dmax=Math.max(dmax,dens[b]); }
   let cmax=0; for(const [,y] of wien.g) cmax=Math.max(cmax,y/wien.sum);
   for(const [,y] of planck.g) cmax=Math.max(cmax,y/planck.sum);
@@ -368,52 +403,102 @@ function drawSpec(){
   for(let b=0;b<NBINS;b++){ const nu=(b+0.5)*bw;
     const col=hsl2rgb(Math.min(1,nu/HV_MAX)*0.78,0.95,0.55);
     ctx.fillStyle=`rgb(${col[0]*255|0},${col[1]*255|0},${col[2]*255|0})`;
-    const bh=(dens[b]/ymax)*(h-m.t-m.b);
-    ctx.fillRect(m.l+b*bwPix, h-m.b-bh, bwPix*0.92, bh); }
+    const bh=(dens[b]/ymax)*(h-m.t-m.b); ctx.fillRect(m.l+b*bwPix, h-m.b-bh, bwPix*0.92, bh); }
   function plot(curve,color,lw,alpha){ ctx.strokeStyle=color; ctx.globalAlpha=alpha;
     ctx.lineWidth=lw; ctx.beginPath();
     curve.g.forEach(([x,y],i)=>{ const Y=y/curve.sum;
       const X=m.l+(x/HV_MAX)*(w-m.l-m.r), YY=h-m.b-(Y/ymax)*(h-m.t-m.b);
       i?ctx.lineTo(X,YY):ctx.moveTo(X,YY); }); ctx.stroke(); ctx.globalAlpha=1; }
-  plot(wien,'#000000', planckMode?1.2:2.8, planckMode?0.5:1);
-  plot(planck,'#ff3b3b', planckMode?2.8:1.2, planckMode?1:0.6);
+  plot(wien,'#ffffff', planckMode?1.4:3.0, planckMode?0.55:1);
+  plot(planck,'#ff4d4d', planckMode?4.5:2.6, planckMode?1:0.7);
+  panelLabel(ctx,m,label); ctx.restore();
 }
+
+function drawDiffusionAt(ctx,x0,y0,w,h,label){
+  ctx.save(); ctx.translate(x0,y0);
+  const m={l:34,r:8,t:8,b:20}; axis(ctx,w,h,m);
+  if(!diffusion || diffData.length<3){ ctx.fillStyle='#667'; ctx.font='12px sans-serif';
+    ctx.fillText('press “Diffusion”', m.l+16, h/2); panelLabel(ctx,m,label); ctx.restore(); return; }
+  const tmax=diffData[diffData.length-1][0]||1;
+  let dmax=0; for(const d of diffData) dmax=Math.max(dmax,d[1]); dmax=Math.max(dmax*1.15,1e-3);
+  const X=t=>m.l+(t/tmax)*(w-m.l-m.r), Y=d=>h-m.b-(Math.min(d,dmax)/dmax)*(h-m.t-m.b);
+  let A=0,c=0; for(const [t,d] of diffData){ if(t>0 && t<tmax*0.25){ A+=d/Math.sqrt(t); c++; } } if(c) A/=c;
+  ctx.strokeStyle='#e0883b'; ctx.setLineDash([5,4]); ctx.lineWidth=2; ctx.beginPath();
+  for(let p=0;p<=120;p++){ const t=p/120*tmax; p?ctx.lineTo(X(t),Y(A*Math.sqrt(t))):ctx.moveTo(X(t),Y(A*Math.sqrt(t))); }
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.strokeStyle='#5b8def'; ctx.lineWidth=2.2; ctx.beginPath();
+  diffData.forEach(([t,d],i)=> i?ctx.lineTo(X(t),Y(d)):ctx.moveTo(X(t),Y(d))); ctx.stroke();
+  ctx.fillStyle='#9aa6c0'; ctx.font='10px sans-serif';
+  ctx.fillText('time →', w-46, h-6); ctx.fillText('|Δr|', m.l-30, m.t+10);
+  panelLabel(ctx,m,label); ctx.restore();
+}
+
+// mono wrappers — clear each canvas, then draw into it
+function drawSpeed(){ const ch=speedCh; ch.ctx.clearRect(0,0,ch.c._w,ch.c._h); drawSpeedAt(ch.ctx,0,0,ch.c._w,ch.c._h); }
+function drawSpec(){ const ch=specCh; ch.ctx.clearRect(0,0,ch.c._w,ch.c._h); drawSpecAt(ch.ctx,0,0,ch.c._w,ch.c._h); }
+function drawDiffusion(){ const ch=diffCh; ch.ctx.clearRect(0,0,ch.c._w,ch.c._h); drawDiffusionAt(ch.ctx,0,0,ch.c._w,ch.c._h); }
+
 
 // ---------------- main loop ----------------
 function resize(){ const r=document.getElementById('viewwrap').getBoundingClientRect();
   renderer.setPixelRatio(devicePixelRatio||1); renderer.setSize(r.width,r.height,false);
   camera.aspect=r.width/r.height; camera.updateProjectionMatrix();
-  speedCh.fit(); specCh.fit(); }
+  speedCh.fit(); specCh.fit(); diffCh.fit(); }
 window.addEventListener('resize', resize);
 
 let liveCount=0;
 function animate(){
   requestAnimationFrame(animate);
-  for(let s=0;s<SUBSTEPS;s++) step();
+  if(!paused){ dt = DT*speed; step();
+    if(diffusion && diffData.length<1400) diffData.push([simTime-diffT0, medianDisplacement()]);
+  }
   liveCount=ph.E.length;
   particles.geometry.attributes.position.needsUpdate=true;
   // photons
   const pa=phPosAttr.array, ca=phColAttr.array, c3=[0,0,0];
   const npho=Math.min(PH_MAX, ph.E.length);
   for(let k=0;k<npho;k++){ pa[3*k]=ph.pos[3*k]; pa[3*k+1]=ph.pos[3*k+1]; pa[3*k+2]=ph.pos[3*k+2];
+    const fade=Math.max(0, 1-ph.age[k]/PH_LIFE);          // dim as the photon ages
     const col=hsl2rgb(Math.min(1,ph.E[k]/HV_MAX)*0.78,0.95,0.6);
-    ca[3*k]=col[0]; ca[3*k+1]=col[1]; ca[3*k+2]=col[2]; }
+    ca[3*k]=col[0]*fade; ca[3*k+1]=col[1]*fade; ca[3*k+2]=col[2]*fade; }
   phGeo.setDrawRange(0, npho);
   phPosAttr.needsUpdate=true; phColAttr.needsUpdate=true;
   photons.visible=document.getElementById('showPhotons').checked;
   updateTrailGeometry();
+  controls.update();                       // drives auto-spin
   renderer.render(scene,camera);
-  drawSpeed(); drawSpec();
+  drawSpeed(); drawSpec(); drawDiffusion();
   const rms=(()=>{let s=0;for(let i=0;i<N;i++)s+=vel[3*i]**2+vel[3*i+1]**2+vel[3*i+2]**2;return Math.sqrt(s/N);})();
   document.getElementById('hud').innerHTML=
     `particles: ${N}<br>rms speed: ${rms.toFixed(2)} (eq ${(Math.sqrt(3*KT)).toFixed(2)})<br>photons live: ${liveCount}`;
 }
 
 // ---------------- UI ----------------
-document.getElementById('tracked').addEventListener('change', e=> setTracked(+e.target.value));
+document.getElementById('tracked').addEventListener('change', e=>{ diffusion=false; setTracked(+e.target.value); });
 document.getElementById('showParticles').addEventListener('change', e=> particles.visible=e.target.checked);
 document.getElementById('showTraj').addEventListener('change', e=>{ for(const tr of trails) tr.line.visible=e.target.checked; });
-document.getElementById('reset').addEventListener('click', ()=>{ initState(); setTracked(+document.getElementById('tracked').value); });
+document.getElementById('reset').addEventListener('click', ()=>{ diffusion=false; diffData=[]; initState(); setTracked(+document.getElementById('tracked').value); });
+document.getElementById('diffusion').addEventListener('click', ()=>{
+  const c=L/2;
+  const order=[...Array(N).keys()].sort((a,b)=>
+    (Math.hypot(pos[3*a]-c,pos[3*a+1]-c,pos[3*a+2]-c)) -
+    (Math.hypot(pos[3*b]-c,pos[3*b+1]-c,pos[3*b+2]-c)));
+  document.getElementById('tracked').value='30';
+  setTracked(30, order);            // 30 nearest the centre
+  document.getElementById('showTraj').checked=true;
+  for(const tr of trails) tr.line.visible=true;
+  diffOrigins = trails.map(tr=>[pos[3*tr.idx], pos[3*tr.idx+1], pos[3*tr.idx+2]]);
+  diffusion=true; diffT0=simTime; diffData=[];
+});
+const speedEl=document.getElementById('speed'), speedVal=document.getElementById('speedVal');
+speedEl.addEventListener('input', e=>{ speed=+e.target.value; speedVal.textContent=speed.toFixed(2)+'×'; });
+const pauseBtn=document.getElementById('pause');
+pauseBtn.addEventListener('click', ()=>{ paused=!paused; pauseBtn.textContent=paused?'Play':'Pause'; });
+controls.autoRotateSpeed=1.3;
+document.getElementById('autospin').addEventListener('click', e=>{
+  controls.autoRotate=!controls.autoRotate;
+  e.target.classList.toggle('on', controls.autoRotate);
+});
 document.querySelectorAll('#modeSeg button').forEach(btn=>{
   btn.addEventListener('click', ()=>{
     document.querySelectorAll('#modeSeg button').forEach(b=>b.classList.remove('on'));
@@ -429,7 +514,7 @@ document.querySelectorAll('#modeSeg button').forEach(btn=>{
 
 initState();
 resize();
-setTracked(1);
+setTracked(30);
 animate();
 </script>
 </body>
